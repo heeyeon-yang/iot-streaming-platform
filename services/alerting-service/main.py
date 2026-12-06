@@ -1,143 +1,136 @@
+"""alerting-service: Kinesis -> threshold check -> Slack.
+
+The read loop (checkpoints, retries, DLQ, graceful shutdown) is in
+iot_common.consumer; this file only decides whether a reading needs an alert.
+"""
+
 import json
 import os
-import time
+import urllib.error
 import urllib.request
 from collections import deque
 
-import boto3
+from prometheus_client import Counter
 
-from health import start_health_server, mark_unhealthy
+from iot_common import observability as obs
+from iot_common.consumer import build_from_env
 
-AWS_REGION = os.environ.get("AWS_REGION", "ap-northeast-2")
-STREAM_NAME = os.environ.get("KINESIS_STREAM_NAME", "iot-sensor-stream")
-POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "5"))
+log = obs.setup_logging("alerting-service")
+
 SLACK_WEBHOOK_URL = os.environ.get("SLACK_WEBHOOK_URL", "")
 
 # Threshold per sensor type. Anything outside [min, max] triggers an alert.
-# Hardcoded for now; move to a config map once there's more than a couple of sensor types.
-THRESHOLDS = {
+# Overridable with THRESHOLDS_JSON so ops can tune it from the ConfigMap without a rebuild.
+DEFAULT_THRESHOLDS = {
     "temperature": {"min": 0, "max": 40},
     "humidity": {"min": 10, "max": 90},
 }
+THRESHOLDS = json.loads(os.environ["THRESHOLDS_JSON"]) if os.environ.get("THRESHOLDS_JSON") else DEFAULT_THRESHOLDS
 
-kinesis = boto3.client("kinesis", region_name=AWS_REGION)
-
-# Rolling restarts briefly run old and new pods side by side, and both call
-# get_shard_iterator with LATEST independently. That can hand out overlapping
-# records for a few seconds around the restart. Track recently-seen sequence
-# numbers to drop duplicates instead of double-alerting.
-DEDUP_WINDOW_SIZE = 500
-_seen_sequence_numbers = deque(maxlen=DEDUP_WINDOW_SIZE)
-_seen_sequence_number_set = set()
+ALERTS_TOTAL = Counter("iot_alerts_total", "Threshold alerts raised", ["sensor_type", "delivered"])
 
 
-def is_duplicate(sequence_number):
-    if sequence_number in _seen_sequence_number_set:
-        return True
-
-    if len(_seen_sequence_numbers) == DEDUP_WINDOW_SIZE:
-        oldest = _seen_sequence_numbers.popleft()
-        _seen_sequence_number_set.discard(oldest)
-
-    _seen_sequence_numbers.append(sequence_number)
-    _seen_sequence_number_set.add(sequence_number)
-    return False
+class SlackDeliveryError(Exception):
+    pass
 
 
-def get_shard_iterators():
-    stream_desc = kinesis.describe_stream(StreamName=STREAM_NAME)
-    shard_ids = [s["ShardId"] for s in stream_desc["StreamDescription"]["Shards"]]
+class Deduplicator:
+    """Remember the last N sequence numbers.
 
-    iterators = {}
-    for shard_id in shard_ids:
-        response = kinesis.get_shard_iterator(
-            StreamName=STREAM_NAME,
-            ShardId=shard_id,
-            ShardIteratorType="LATEST",
-        )
-        iterators[shard_id] = response["ShardIterator"]
+    Checkpoints make delivery at-least-once: if the pod dies after alerting but
+    before the checkpoint write, the batch is replayed. This window drops those
+    replays within a process; across a crash a repeat alert is possible and
+    accepted (an extra alert is better than a missed one).
+    """
 
-    return iterators
+    def __init__(self, size=500):
+        self._order = deque(maxlen=size)
+        self._seen = set()
+
+    def seen(self, key):
+        if key in self._seen:
+            return True
+        if len(self._order) == self._order.maxlen:
+            self._seen.discard(self._order[0])
+        self._order.append(key)
+        self._seen.add(key)
+        return False
+
+    def forget(self, key):
+        self._seen.discard(key)
 
 
-def send_slack_alert(message):
-    if not SLACK_WEBHOOK_URL:
-        print(f"[no webhook configured] {message}")
-        return
-
-    body = json.dumps({"text": message}).encode("utf-8")
-    request = urllib.request.Request(
-        SLACK_WEBHOOK_URL,
-        data=body,
-        headers={"Content-Type": "application/json"},
+def breach_message(reading, thresholds=None):
+    """Return the alert text if the reading is out of range, else None."""
+    thresholds = thresholds or THRESHOLDS
+    limits = thresholds.get(reading.get("sensorType"))
+    value = reading.get("value")
+    if limits is None or not isinstance(value, (int, float)):
+        return None
+    if limits["min"] <= value <= limits["max"]:
+        return None
+    return (
+        f":warning: {reading['deviceId']} reported {reading['sensorType']}={value}, "
+        f"outside expected range [{limits['min']}, {limits['max']}]"
     )
 
+
+def send_slack(message):
+    if not SLACK_WEBHOOK_URL:
+        log.info("no webhook configured, alert logged only", extra={"fields": {"alert": message}})
+        return False
+    request = urllib.request.Request(
+        SLACK_WEBHOOK_URL,
+        data=json.dumps({"text": message}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
     try:
         urllib.request.urlopen(request, timeout=5)
-    except Exception as err:
-        print(f"Failed to send Slack alert: {err}")
+        return True
+    except (urllib.error.URLError, TimeoutError) as err:
+        # Raise so the consumer retries with backoff, then dead-letters it.
+        # Previously this was printed and swallowed, so a Slack outage lost alerts silently.
+        raise SlackDeliveryError(str(err)) from err
 
 
-def check_threshold(reading):
-    sensor_type = reading.get("sensorType")
-    value = reading.get("value")
-    threshold = THRESHOLDS.get(sensor_type)
+def make_handler(dedup=None, notify=send_slack):
+    dedup = dedup or Deduplicator()
 
-    if threshold is None:
-        return
+    def handle(record):
+        if dedup.seen(record["SequenceNumber"]):
+            return "duplicate"
+        try:
+            reading = json.loads(record["Data"])
+        except json.JSONDecodeError:
+            return "malformed"
+        if not all(k in reading for k in ("deviceId", "sensorType", "value")):
+            return "malformed"
+        message = breach_message(reading)
+        if message:
+            log.warning("threshold breached", extra={"fields": {"device_id": reading["deviceId"], "alert": message}})
+            try:
+                delivered = notify(message)
+            except SlackDeliveryError:
+                dedup.forget(record["SequenceNumber"])  # let the retry through
+                raise
+            ALERTS_TOTAL.labels(reading["sensorType"], str(bool(delivered)).lower()).inc()
+        return "ok"
 
-    if value < threshold["min"] or value > threshold["max"]:
-        message = (
-            f":warning: {reading['deviceId']} reported {sensor_type}={value}, "
-            f"outside expected range [{threshold['min']}, {threshold['max']}]"
-        )
-        print(message)
-        send_slack_alert(message)
-
-
-def process_record(record):
-    if is_duplicate(record["SequenceNumber"]):
-        return
-
-    payload = json.loads(record["Data"])
-
-    required_fields = ("deviceId", "sensorType", "value")
-    if not all(field in payload for field in required_fields):
-        print(f"Skipping malformed record: {payload}")
-        return
-
-    check_threshold(payload)
-
-
-def poll_loop():
-    iterators = get_shard_iterators()
-
-    while True:
-        for shard_id, shard_iterator in list(iterators.items()):
-            response = kinesis.get_records(ShardIterator=shard_iterator, Limit=100)
-
-            for record in response["Records"]:
-                try:
-                    process_record(record)
-                except Exception as err:
-                    print(f"Failed to process record: {err}")
-
-            next_iterator = response.get("NextShardIterator")
-            if next_iterator:
-                iterators[shard_id] = next_iterator
-
-        time.sleep(POLL_INTERVAL_SECONDS)
+    return handle
 
 
 def main():
-    start_health_server(port=8080)
-    print(f"alerting-service started, polling stream '{STREAM_NAME}' every {POLL_INTERVAL_SECONDS}s")
-
+    obs.start_http_server(port=8080)
+    # LATEST on first start: alerting on readings from up to 24h ago isn't useful.
+    # After that the checkpoint takes over, so restarts don't skip anything.
+    consumer = build_from_env("alerting-service", make_handler(), default_initial_position="LATEST")
+    consumer.install_signal_handlers()
+    log.info("alerting-service started", extra={"fields": {"thresholds": THRESHOLDS}})
     try:
-        poll_loop()
-    except Exception as err:
-        print(f"Fatal error in poll loop: {err}")
-        mark_unhealthy()
+        consumer.run()
+    except Exception:
+        log.exception("fatal error in consumer loop")
+        obs.mark_unhealthy()
         raise
 
 

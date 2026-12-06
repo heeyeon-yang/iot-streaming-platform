@@ -1,67 +1,127 @@
-name: Build and Push Images
+name: Build and Deploy
 
+# After merge to main: build only the services that changed, scan them, push
+# immutable git-SHA tags to ECR, then bump just those tags in the manifests repo.
+# ArgoCD picks up the manifests commit.
 on:
   push:
-    branches: [ main ]
+    branches: [main]
     paths:
-      - 'services/**'
+      - "services/**"
+  workflow_dispatch: # manual run rebuilds and redeploys all four services
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false # never interrupt a manifests commit halfway
+
+permissions:
+  contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.pick.outputs.services }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            ingestion-api: [services/ingestion-api/**]
+            read-api: [services/read-api/**]
+            stream-processor: [services/stream-processor/**, services/common/**]
+            alerting-service: [services/alerting-service/**, services/common/**]
+      - id: pick
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo 'services=["ingestion-api","read-api","stream-processor","alerting-service"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'services=${{ steps.filter.outputs.changes }}' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: changes
+    if: needs.changes.outputs.services != '[]'
     runs-on: ubuntu-latest
     permissions:
-      id-token: write
+      id-token: write # OIDC to AWS, no stored keys
       contents: read
-
+    strategy:
+      fail-fast: true
+      matrix:
+        service: ${{ fromJson(needs.changes.outputs.services) }}
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Debug Role ARN
-        run: echo "role-to-assume=arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/iot-streaming-github-actions-role"
-
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/iot-streaming-github-actions-role
           aws-region: ap-northeast-2
 
-      - name: Log in to Amazon ECR
-        id: login-ecr
+      - id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and Push Images
+      - name: Build
         env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
+          IMAGE: ${{ steps.login-ecr.outputs.registry }}/iot-streaming-platform/${{ matrix.service }}:${{ github.sha }}
         run: |
-          SERVICES=("ingestion-api" "read-api" "stream-processor" "alerting-service")
-          for SERVICE in "${SERVICES[@]}"; do
-            echo "Building $SERVICE..."
-            docker build -t $ECR_REGISTRY/iot-streaming-platform/$SERVICE:$IMAGE_TAG -t $ECR_REGISTRY/iot-streaming-platform/$SERVICE:latest ./services/$SERVICE
-            docker push $ECR_REGISTRY/iot-streaming-platform/$SERVICE:$IMAGE_TAG
-            docker push $ECR_REGISTRY/iot-streaming-platform/$SERVICE:latest
-          done
+          case "${{ matrix.service }}" in
+            stream-processor|alerting-service) CONTEXT=services ;;
+            *) CONTEXT=services/${{ matrix.service }} ;;
+          esac
+          docker build -t "$IMAGE" -f services/${{ matrix.service }}/Dockerfile "$CONTEXT"
 
-      - name: Update Manifests Repo
+      # Gate: an image with a fixable CRITICAL/HIGH CVE never reaches ECR.
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.login-ecr.outputs.registry }}/iot-streaming-platform/${{ matrix.service }}:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      # Only the SHA tag: ECR tags are immutable, and `latest` made it impossible to tell
+      # which build a pod was running.
+      - name: Push
+        run: docker push ${{ steps.login-ecr.outputs.registry }}/iot-streaming-platform/${{ matrix.service }}:${{ github.sha }}
+
+  update-manifests:
+    needs: [changes, build]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/iot-streaming-github-actions-role
+          aws-region: ap-northeast-2
+
+      - id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: imranismail/setup-kustomize@v2
+
+      - name: Bump image tags for the services that were built
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           GH_PAT: ${{ secrets.MANIFESTS_REPO_PAT }}
-          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           IMAGE_TAG: ${{ github.sha }}
+          SERVICES: ${{ needs.changes.outputs.services }}
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git clone https://${GH_PAT}@github.com/heeyeon-yang/iot-streaming-platform-manifests.git
-          cd iot-streaming-platform-manifests
+          git clone "https://x-access-token:${GH_PAT}@github.com/heeyeon-yang/iot-streaming-platform-manifests.git"
+          cd iot-streaming-platform-manifests/base
 
-          sed -i "s|<AWS_ACCOUNT_ID>|${AWS_ACCOUNT_ID}|g" base/kustomization.yaml base/serviceaccounts.yaml
-          cd base
-
-          SERVICES=("ingestion-api" "read-api" "stream-processor" "alerting-service")
-          for SERVICE in "${SERVICES[@]}"; do
-            kustomize edit set image $ECR_REGISTRY/iot-streaming-platform/$SERVICE=:$IMAGE_TAG
+          for SERVICE in $(echo "$SERVICES" | jq -r '.[]'); do
+            kustomize edit set image "$ECR_REGISTRY/iot-streaming-platform/$SERVICE=:$IMAGE_TAG"
           done
 
-          git commit -am "chore: update image tags to ${IMAGE_TAG:0:7}" || exit 0
-          git push origin main
+          git commit -am "chore: deploy $(echo "$SERVICES" | jq -r 'join(", ")') @ ${IMAGE_TAG:0:7}" || exit 0
+          # Retry on a race with another commit to the manifests repo.
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin main && exit 0
+            sleep 5
+          done
+          exit 1

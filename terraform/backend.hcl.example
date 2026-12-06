@@ -1,0 +1,1 @@
+bucket = "iot-streaming-tfstate-<AWS_ACCOUNT_ID>"

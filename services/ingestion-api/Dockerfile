@@ -1,11 +1,16 @@
 FROM node:20-alpine
 
+ENV NODE_ENV=production
 WORKDIR /app
 
-COPY package.json ./
-RUN npm install --omit=dev
+# Lockfile + npm ci: the image gets exactly the dependency versions that were tested.
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
 
-COPY server.js ./
+COPY app.js server.js ./
+
+# Matches runAsUser in the Deployment.
+USER 10001
 
 EXPOSE 3000
 

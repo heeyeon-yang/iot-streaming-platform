@@ -91,3 +91,12 @@
 - 8/14에 보류했던 sts:AssumeRoleWithWebIdentity 에러 -> IAM Role Trust Policy의 sub claim 조건이 계정/repo ID 포함하도록 업데이트 (terraform-ecr/github-oidc.tf 반영)해서 해결
 - run #4(트리거용 커밋)에서 OIDC는 통과했는데 "Update Manifests Repo" 스텝의 kustomize edit set image에서 실패 -> 이미지 경로 수정
 - run #5에서 build-and-deploy.yml 전체 성공 확인 (ECR push -> manifests repo 이미지 태그 커밋까지 end-to-end)
+
+## 2026-12 v2: 운영 수준으로 고도화
+- 컨슈머 체크포인트(DynamoDB) + 재시도/백오프 + SQS DLQ + SIGTERM 정상 종료, 공통 모듈 `services/common/iot_common`으로 분리
+- range key 초 → 밀리초 (같은 초 데이터 덮어쓰기 버그)
+- 서비스 테스트 추가 (Python 18개, Node 10개), PR CI 게이트 (lint, test, tflint, Checkov, Trivy)
+- 변경된 서비스만 빌드, ECR 태그 immutable, latest 제거
+- Terraform: S3 원격 state, CNI/metrics-server add-on 코드화, VPC Gateway Endpoint, 체크포인트·DLQ·알람
+- 매니페스트: probe, securityContext, HPA, PDB, NetworkPolicy, AppProject, 모니터링 스택
+- 자세한 내용: docs/06-reliability-and-operations.md, 검증 계획: docs/07-validation-plan.md

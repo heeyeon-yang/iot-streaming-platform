@@ -1,84 +1,90 @@
+"""stream-processor: Kinesis -> DynamoDB.
+
+The read loop (checkpoints, retries, DLQ, graceful shutdown) is in
+iot_common.consumer; this file only knows how to turn one record into one item.
+"""
+
 import json
 import os
 import time
 from datetime import datetime
+from decimal import Decimal
+
 import boto3
-from health import start_health_server, mark_unhealthy
 
-AWS_REGION = os.environ.get("AWS_REGION", "ap-northeast-2")
-STREAM_NAME = os.environ.get("KINESIS_STREAM_NAME", "iot-sensor-stream")
-TABLE_NAME = os.environ.get("DYNAMODB_TABLE_NAME", "sensor-readings")
-POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "5"))
+from iot_common import observability as obs
+from iot_common.consumer import build_from_env
 
-kinesis = boto3.client("kinesis", region_name=AWS_REGION)
-dynamodb = boto3.resource("dynamodb", region_name=AWS_REGION)
-table = dynamodb.Table(TABLE_NAME)
+log = obs.setup_logging("stream-processor")
+
+READING_TTL_DAYS = int(os.environ.get("READING_TTL_DAYS", "30"))
+REQUIRED_FIELDS = ("deviceId", "sensorType", "value", "timestamp")
 
 
-def get_shard_iterators():
-    """Return one iterator per shard, starting from the latest record."""
-    stream_desc = kinesis.describe_stream(StreamName=STREAM_NAME)
-    shard_ids = [s["ShardId"] for s in stream_desc["StreamDescription"]["Shards"]]
-    iterators = {}
-    for shard_id in shard_ids:
-        response = kinesis.get_shard_iterator(
-            StreamName=STREAM_NAME,
-            ShardId=shard_id,
-            ShardIteratorType="LATEST",
-        )
-        iterators[shard_id] = response["ShardIterator"]
-    return iterators
+class MalformedRecord(Exception):
+    """Payload can't ever be stored; retrying won't help, so it goes straight to 'malformed'."""
 
 
-def process_record(record):
-    """Parse one Kinesis record and write it to DynamoDB.
+def to_item(payload, now=None):
+    """Translate the ingestion-api payload into the DynamoDB item shape.
 
-    Incoming payload uses camelCase keys (deviceId, sensorType) and an
-    ISO 8601 timestamp string, produced by the Node.js ingestion-api.
-    The DynamoDB table uses snake_case keys (device_id) with a numeric
-    (epoch seconds) timestamp as the range key, so we convert here.
+    Incoming payload uses camelCase keys (deviceId, sensorType) and an ISO 8601
+    timestamp string, produced by the Node.js ingestion-api. The table uses
+    snake_case keys with a numeric range key, so we convert here.
+
+    The range key is epoch *milliseconds*. With epoch seconds, two readings from
+    the same device in the same second had the same key and the second PutItem
+    silently overwrote the first. Milliseconds keep them distinct, and because the
+    key is derived from the payload, replaying the same record writes the same
+    item again: PutItem is idempotent, which at-least-once delivery requires.
     """
-    payload = json.loads(record["Data"])
-    required_fields = ("deviceId", "sensorType", "value", "timestamp")
-    if not all(field in payload for field in required_fields):
-        print(f"Skipping malformed record: {payload}")
-        return
+    if not all(field in payload for field in REQUIRED_FIELDS):
+        raise MalformedRecord(f"missing fields: {payload}")
+    try:
+        ts = datetime.fromisoformat(str(payload["timestamp"]).replace("Z", "+00:00"))
+        value = Decimal(str(payload["value"]))
+    except (ValueError, ArithmeticError) as err:
+        raise MalformedRecord(str(err)) from err
 
-    timestamp_dt = datetime.fromisoformat(payload["timestamp"].replace("Z", "+00:00"))
-    item = {
-        "device_id": payload["deviceId"],
-        "sensor_type": payload["sensorType"],
-        "value": payload["value"],
-        "timestamp": int(timestamp_dt.timestamp()),
+    now = now if now is not None else time.time()
+    return {
+        "device_id": str(payload["deviceId"]),
+        "sensor_type": str(payload["sensorType"]),
+        "value": value,
+        "timestamp": int(ts.timestamp() * 1000),
+        "expires_at": int(now) + READING_TTL_DAYS * 86400,
     }
-    table.put_item(Item=item)
-    print(f"Stored reading: {item['device_id']} / {item['sensor_type']} = {item['value']}")
 
 
-def poll_loop():
-    iterators = get_shard_iterators()
-    while True:
-        for shard_id, shard_iterator in list(iterators.items()):
-            response = kinesis.get_records(ShardIterator=shard_iterator, Limit=100)
-            for record in response["Records"]:
-                try:
-                    process_record(record)
-                except Exception as err:
-                    print(f"Failed to process record: {err}")
-            next_iterator = response.get("NextShardIterator")
-            if next_iterator:
-                iterators[shard_id] = next_iterator
-        time.sleep(POLL_INTERVAL_SECONDS)
+def make_handler(table):
+    def handle(record):
+        try:
+            payload = json.loads(record["Data"])
+            item = to_item(payload)
+        except (MalformedRecord, json.JSONDecodeError) as err:
+            fields = {"error": str(err), "sequence_number": record["SequenceNumber"]}
+            log.warning("skipping malformed record", extra={"fields": fields})
+            return "malformed"
+        table.put_item(Item=item)
+        return "ok"
+
+    return handle
 
 
 def main():
-    start_health_server(port=8080)
-    print(f"stream-processor started, polling stream '{STREAM_NAME}' every {POLL_INTERVAL_SECONDS}s")
+    obs.start_http_server(port=8080)
+    table = boto3.resource("dynamodb", region_name=os.environ.get("AWS_REGION", "ap-northeast-2")).Table(
+        os.environ.get("DYNAMODB_TABLE_NAME", "sensor-readings")
+    )
+    # TRIM_HORIZON on first start: nothing in the stream's retention window is skipped.
+    consumer = build_from_env("stream-processor", make_handler(table), default_initial_position="TRIM_HORIZON")
+    consumer.install_signal_handlers()
+    log.info("stream-processor started")
     try:
-        poll_loop()
-    except Exception as err:
-        print(f"Fatal error in poll loop: {err}")
-        mark_unhealthy()
+        consumer.run()
+    except Exception:
+        log.exception("fatal error in consumer loop")
+        obs.mark_unhealthy()
         raise
 
 
