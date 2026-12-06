@@ -1,51 +1,22 @@
-const express = require('express');
-const { KinesisClient, PutRecordCommand } = require('@aws-sdk/client-kinesis');
-
-const app = express();
-app.use(express.json());
+const { KinesisClient } = require('@aws-sdk/client-kinesis');
+const { createApp } = require('./app');
 
 const PORT = process.env.PORT || 3000;
-const STREAM_NAME = process.env.KINESIS_STREAM_NAME || 'iot-sensor-stream';
+const STREAM_NAME = process.env.KINESIS_STREAM_NAME || 'iot-sensor-data';
 const AWS_REGION = process.env.AWS_REGION || 'ap-northeast-2';
+// Time between SIGTERM and closing the listener, so kube-proxy/endpoints drop this pod first.
+const DRAIN_SECONDS = Number(process.env.DRAIN_SECONDS || 5);
 
-const kinesisClient = new KinesisClient({ region: AWS_REGION });
+const kinesis = new KinesisClient({ region: AWS_REGION, maxAttempts: 3 });
+const { app, state } = createApp({ kinesis, streamName: STREAM_NAME });
 
-// Kubernetes liveness/readiness probes hit this
-app.get('/health', (req, res) => {
-  res.status(200).json({ status: 'ok' });
+const server = app.listen(PORT, () => {
+  console.log(JSON.stringify({ level: 'INFO', msg: 'ingestion-api listening', port: Number(PORT) }));
 });
 
-// Simulated devices POST sensor readings here
-app.post('/ingest', async (req, res) => {
-  const { deviceId, sensorType, value, timestamp } = req.body;
-
-  if (!deviceId || !sensorType || value === undefined) {
-    return res.status(400).json({
-      error: 'deviceId, sensorType, and value are required'
-    });
-  }
-
-  const record = {
-    deviceId,
-    sensorType,
-    value,
-    timestamp: timestamp || new Date().toISOString()
-  };
-
-  try {
-    await kinesisClient.send(new PutRecordCommand({
-      StreamName: STREAM_NAME,
-      Data: Buffer.from(JSON.stringify(record)),
-      PartitionKey: deviceId
-    }));
-
-    res.status(202).json({ status: 'accepted' });
-  } catch (err) {
-    console.error('Failed to write to Kinesis:', err.message);
-    res.status(502).json({ error: 'failed to forward record' });
-  }
-});
-
-app.listen(PORT, () => {
-  console.log(`ingestion-api listening on port ${PORT}`);
+// Graceful shutdown: fail readiness, wait for endpoints to update, finish in-flight requests, exit.
+process.on('SIGTERM', () => {
+  state.shuttingDown = true;
+  console.log(JSON.stringify({ level: 'INFO', msg: 'SIGTERM received, draining', drainSeconds: DRAIN_SECONDS }));
+  setTimeout(() => server.close(() => process.exit(0)), DRAIN_SECONDS * 1000);
 });

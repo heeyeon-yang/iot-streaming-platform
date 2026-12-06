@@ -1,0 +1,29 @@
+# Checks skipped on purpose, with the reason. Everything else must pass in CI.
+skip-check:
+  # Dockerfile HEALTHCHECK: Kubernetes probes do this job; Docker's HEALTHCHECK is ignored by kubelet.
+  - CKV_DOCKER_2
+  # ECR images use AES256 (default) instead of a customer KMS key: no key cost, same at-rest encryption.
+  - CKV_AWS_136
+  # SQS DLQ / SNS use AWS-managed encryption (SSE-SQS); a CMK adds cost without a real requirement here.
+  - CKV_AWS_26
+  # DynamoDB PITR: tables hold demo sensor data with TTL; enable PITR for real data.
+  - CKV_AWS_28
+  # DynamoDB CMK encryption: AWS-owned key encryption is on by default.
+  - CKV_AWS_119
+  # Kinesis CMK: uses AWS-managed alias/aws/kinesis.
+  - CKV_AWS_185
+  # EKS public endpoint: kept public (no VPN/bastion); restricted by cluster_endpoint_public_access_cidrs.
+  - CKV_AWS_39
+  - CKV_AWS_38
+  # EKS secrets envelope encryption handled by the module's default KMS key.
+  - CKV_AWS_58
+  # CloudWatch log group KMS: 7-day control-plane logs, AWS-managed encryption is enough.
+  - CKV_AWS_158
+  # S3 state bucket: access logging / cross-region replication / event notifications are overkill for one state bucket.
+  - CKV_AWS_18
+  - CKV_AWS_144
+  - CKV2_AWS_62
+  - CKV_AWS_145
+  # Third-party modules are pinned by major version through the registry; scanned separately upstream.
+  - CKV_TF_1
+  - CKV_TF_2

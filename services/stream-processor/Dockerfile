@@ -1,12 +1,22 @@
+# Build context is services/ (not services/stream-processor) so the shared iot_common
+# package can be copied in. CI: docker build -f services/stream-processor/Dockerfile services
 FROM python:3.12-slim
 
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
 WORKDIR /app
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY stream-processor/requirements.txt ./
+RUN pip install -r requirements.txt
 
-COPY main.py health.py ./
+COPY common/iot_common ./iot_common
+COPY stream-processor/main.py ./
+
+# Matches runAsUser in the Deployment; no home dir or shell needed.
+RUN useradd --system --uid 10001 --no-create-home app
+USER 10001
 
 EXPOSE 8080
 

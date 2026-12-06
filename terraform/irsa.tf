@@ -1,109 +1,75 @@
 locals {
   k8s_namespace = "iot-streaming"
-}
+  oidc_issuer   = replace(module.eks.cluster_oidc_issuer_url, "https://", "")
 
-# Trust policy shared shape: only pods running as a specific K8s service account
-# in our namespace can assume these roles — this is what makes IRSA safe.
-data "aws_iam_policy_document" "assume_role_ingestion_api" {
-  statement {
-    effect  = "Allow"
-    actions = ["sts:AssumeRoleWithWebIdentity"]
+  kinesis_read_actions = [
+    "kinesis:GetRecords",
+    "kinesis:GetShardIterator",
+    "kinesis:DescribeStream",
+    "kinesis:DescribeStreamSummary",
+    "kinesis:ListShards",
+  ]
 
-    principals {
-      type        = "Federated"
-      identifiers = [module.eks.oidc_provider_arn]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "${replace(module.eks.cluster_oidc_issuer_url, "https://", "")}:sub"
-      values   = ["system:serviceaccount:${local.k8s_namespace}:ingestion-api"]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "${replace(module.eks.cluster_oidc_issuer_url, "https://", "")}:aud"
-      values   = ["sts.amazonaws.com"]
-    }
+  checkpoint_statement = {
+    Effect   = "Allow"
+    Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]
+    Resource = aws_dynamodb_table.checkpoints.arn
   }
-}
 
-resource "aws_iam_role" "ingestion_api" {
-  name               = "iot-streaming-ingestion-api"
-  assume_role_policy = data.aws_iam_policy_document.assume_role_ingestion_api.json
-}
-
-resource "aws_iam_role_policy" "ingestion_api" {
-  name = "kinesis-put"
-  role = aws_iam_role.ingestion_api.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = ["kinesis:PutRecord", "kinesis:PutRecords"]
-      Resource = aws_kinesis_stream.sensor_data.arn
-    }]
-  })
-}
-
-# stream-processor: reads Kinesis, writes DynamoDB
-data "aws_iam_policy_document" "assume_role_stream_processor" {
-  statement {
-    effect  = "Allow"
-    actions = ["sts:AssumeRoleWithWebIdentity"]
-
-    principals {
-      type        = "Federated"
-      identifiers = [module.eks.oidc_provider_arn]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "${replace(module.eks.cluster_oidc_issuer_url, "https://", "")}:sub"
-      values   = ["system:serviceaccount:${local.k8s_namespace}:stream-processor"]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "${replace(module.eks.cluster_oidc_issuer_url, "https://", "")}:aud"
-      values   = ["sts.amazonaws.com"]
-    }
+  dlq_statement = {
+    Effect   = "Allow"
+    Action   = ["sqs:SendMessage", "sqs:GetQueueUrl"]
+    Resource = aws_sqs_queue.dlq.arn
   }
-}
 
-resource "aws_iam_role" "stream_processor" {
-  name               = "iot-streaming-stream-processor"
-  assume_role_policy = data.aws_iam_policy_document.assume_role_stream_processor.json
-}
-
-resource "aws_iam_role_policy" "stream_processor" {
-  name = "kinesis-read-dynamodb-write"
-  role = aws_iam_role.stream_processor.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
+  # One IAM role per Kubernetes service account, each with only what that service does.
+  # Kinesis server-side encryption uses the AWS-managed key, which needs no extra KMS grants.
+  irsa_roles = {
+    "ingestion-api" = [
       {
-        Effect = "Allow"
-        Action = [
-          "kinesis:GetRecords",
-          "kinesis:GetShardIterator",
-          "kinesis:DescribeStream",
-          "kinesis:DescribeStreamSummary",
-          "kinesis:ListShards"
-        ]
+        Effect   = "Allow"
+        Action   = ["kinesis:PutRecord", "kinesis:PutRecords"]
+        Resource = aws_kinesis_stream.sensor_data.arn
+      },
+    ]
+    "stream-processor" = [
+      {
+        Effect   = "Allow"
+        Action   = local.kinesis_read_actions
         Resource = aws_kinesis_stream.sensor_data.arn
       },
       {
         Effect   = "Allow"
         Action   = ["dynamodb:PutItem", "dynamodb:BatchWriteItem"]
         Resource = aws_dynamodb_table.sensor_readings.arn
-      }
+      },
+      local.checkpoint_statement,
+      local.dlq_statement,
     ]
-  })
+    "alerting-service" = [
+      {
+        Effect   = "Allow"
+        Action   = local.kinesis_read_actions
+        Resource = aws_kinesis_stream.sensor_data.arn
+      },
+      local.checkpoint_statement,
+      local.dlq_statement,
+    ]
+    "read-api" = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem", "dynamodb:Query"]
+        Resource = aws_dynamodb_table.sensor_readings.arn
+      },
+    ]
+  }
 }
 
-# alerting-service: reads Kinesis only
-data "aws_iam_policy_document" "assume_role_alerting_service" {
+# Trust policy: only pods running as this exact service account in our namespace
+# can assume the role. This is what makes IRSA safe.
+data "aws_iam_policy_document" "irsa_assume_role" {
+  for_each = local.irsa_roles
+
   statement {
     effect  = "Allow"
     actions = ["sts:AssumeRoleWithWebIdentity"]
@@ -115,90 +81,54 @@ data "aws_iam_policy_document" "assume_role_alerting_service" {
 
     condition {
       test     = "StringEquals"
-      variable = "${replace(module.eks.cluster_oidc_issuer_url, "https://", "")}:sub"
-      values   = ["system:serviceaccount:${local.k8s_namespace}:alerting-service"]
+      variable = "${local.oidc_issuer}:sub"
+      values   = ["system:serviceaccount:${local.k8s_namespace}:${each.key}"]
     }
 
     condition {
       test     = "StringEquals"
-      variable = "${replace(module.eks.cluster_oidc_issuer_url, "https://", "")}:aud"
+      variable = "${local.oidc_issuer}:aud"
       values   = ["sts.amazonaws.com"]
     }
   }
 }
 
-resource "aws_iam_role" "alerting_service" {
-  name               = "iot-streaming-alerting-service"
-  assume_role_policy = data.aws_iam_policy_document.assume_role_alerting_service.json
+resource "aws_iam_role" "irsa" {
+  for_each           = local.irsa_roles
+  name               = "${var.project_name}-${each.key}"
+  assume_role_policy = data.aws_iam_policy_document.irsa_assume_role[each.key].json
 }
 
-resource "aws_iam_role_policy" "alerting_service" {
-  name = "kinesis-read"
-  role = aws_iam_role.alerting_service.id
+resource "aws_iam_role_policy" "irsa" {
+  for_each = local.irsa_roles
+  name     = "least-privilege"
+  role     = aws_iam_role.irsa[each.key].id
   policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-      Action = [
-        "kinesis:GetRecords",
-        "kinesis:GetShardIterator",
-        "kinesis:DescribeStream",
-        "kinesis:DescribeStreamSummary",
-        "kinesis:ListShards"
-      ]
-      Resource = aws_kinesis_stream.sensor_data.arn
-    }]
+    Version   = "2012-10-17"
+    Statement = each.value
   })
 }
 
-# read-api: reads DynamoDB only
-data "aws_iam_policy_document" "assume_role_read_api" {
-  statement {
-    effect  = "Allow"
-    actions = ["sts:AssumeRoleWithWebIdentity"]
-
-    principals {
-      type        = "Federated"
-      identifiers = [module.eks.oidc_provider_arn]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "${replace(module.eks.cluster_oidc_issuer_url, "https://", "")}:sub"
-      values   = ["system:serviceaccount:${local.k8s_namespace}:read-api"]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "${replace(module.eks.cluster_oidc_issuer_url, "https://", "")}:aud"
-      values   = ["sts.amazonaws.com"]
-    }
-  }
+# Role names are unchanged from the per-service resources this replaced, so the
+# ServiceAccount annotations in the manifests repo still match. The moved blocks
+# let an existing state adopt the new addresses without destroying the roles.
+moved {
+  from = aws_iam_role.ingestion_api
+  to   = aws_iam_role.irsa["ingestion-api"]
 }
-
-resource "aws_iam_role" "read_api" {
-  name               = "iot-streaming-read-api"
-  assume_role_policy = data.aws_iam_policy_document.assume_role_read_api.json
+moved {
+  from = aws_iam_role.stream_processor
+  to   = aws_iam_role.irsa["stream-processor"]
 }
-
-resource "aws_iam_role_policy" "read_api" {
-  name = "dynamodb-read"
-  role = aws_iam_role.read_api.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:Scan"]
-      Resource = aws_dynamodb_table.sensor_readings.arn
-    }]
-  })
+moved {
+  from = aws_iam_role.alerting_service
+  to   = aws_iam_role.irsa["alerting-service"]
+}
+moved {
+  from = aws_iam_role.read_api
+  to   = aws_iam_role.irsa["read-api"]
 }
 
 output "irsa_role_arns" {
-  value = {
-    "ingestion-api"    = aws_iam_role.ingestion_api.arn
-    "stream-processor" = aws_iam_role.stream_processor.arn
-    "alerting-service" = aws_iam_role.alerting_service.arn
-    "read-api"         = aws_iam_role.read_api.arn
-  }
+  value = { for name, role in aws_iam_role.irsa : name => role.arn }
 }

@@ -13,7 +13,7 @@ for i in $(seq 1 20); do
   fi
 
   echo "[$i] sending: $DEVICE / $TYPE / $VALUE"
-  curl -s -X POST http://localhost:3000/ingest \
+  curl -s -X POST "${BASE_URL:-http://localhost:3000}/ingest" \
     -H "Content-Type: application/json" \
     -d "{\"deviceId\":\"$DEVICE\",\"sensorType\":\"$TYPE\",\"value\":$VALUE}"
   echo ""

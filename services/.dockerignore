@@ -1,0 +1,6 @@
+# Context for the Python services is services/ (shared iot_common package).
+**/node_modules
+**/__pycache__
+**/*.pyc
+**/tests
+**/.pytest_cache

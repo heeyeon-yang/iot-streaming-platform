@@ -10,7 +10,7 @@ locals {
 resource "aws_ecr_repository" "services" {
   for_each             = toset(local.ecr_repositories)
   name                 = "iot-streaming-platform/${each.value}"
-  image_tag_mutability = "MUTABLE"
+  image_tag_mutability = "IMMUTABLE" # tags are git SHAs; a tag always means the same image
   force_delete         = true
 
   image_scanning_configuration {
