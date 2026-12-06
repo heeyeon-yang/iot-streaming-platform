@@ -48,6 +48,20 @@ module "eks" {
     }
   }
 
+  # The EKS metrics-server add-on listens on 10251, which the module's default node
+  # security group rules don't open to the control plane. Without this the Metrics API
+  # times out and the HPAs show cpu: <unknown> (found in the validation session).
+  node_security_group_additional_rules = {
+    ingress_cluster_metrics_server = {
+      description                   = "Control plane to metrics-server"
+      protocol                      = "tcp"
+      from_port                     = 10251
+      to_port                       = 10251
+      type                          = "ingress"
+      source_cluster_security_group = true
+    }
+  }
+
   eks_managed_node_groups = {
     default = {
       # AL2023 is the only EKS-optimized Amazon Linux AMI for Kubernetes 1.33+.
